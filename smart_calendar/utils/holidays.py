@@ -10,6 +10,7 @@ from chinese_calendar import (
     is_in_lieu,
     get_holiday_detail,
 )
+from smart_calendar.utils.timezones import today_in_timezone
 
 
 # 节假日名称翻译
@@ -112,10 +113,14 @@ def get_month_holidays(year: int, month: int) -> list[dict]:
     return result
 
 
-def get_upcoming_holidays(from_date: date | None = None, days: int = 90) -> list[dict]:
+def get_upcoming_holidays(
+    from_date: date | None = None,
+    days: int = 90,
+    timezone: str = "Asia/Shanghai",
+) -> list[dict]:
     """获取未来 N 天内的节假日"""
     if from_date is None:
-        from_date = date.today()
+        from_date = today_in_timezone(timezone)
 
     result = []
     seen_names = set()

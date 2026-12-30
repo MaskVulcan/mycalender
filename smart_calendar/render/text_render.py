@@ -15,6 +15,7 @@ from smart_calendar.query.aggregator import AggResult
 from smart_calendar.utils.config import Config
 from smart_calendar.utils.constants import WEEKDAY_ZH
 from smart_calendar.utils.holidays import get_day_label
+from smart_calendar.utils.timezones import EventView
 
 # priority 样式
 _PRIORITY_STYLE = {
@@ -31,7 +32,13 @@ class TextRender:
         self.console = Console()
         self.config = config or Config()
 
-    def render_schedule(self, events: list[Event], title: str = "📅 近期安排"):
+    def render_schedule(
+        self,
+        events: list[Event | EventView],
+        title: str = "📅 近期安排",
+        *,
+        show_timezone: bool = False,
+    ):
         """渲染日程列表表格"""
         if not events:
             self.console.print(Panel("[dim]暂无日程[/dim]", title=title))
@@ -40,6 +47,8 @@ class TextRender:
         table = Table(title=title, show_lines=True, border_style="blue")
         table.add_column("日期", style="cyan", width=12, no_wrap=True)
         table.add_column("时间", style="green", width=13, no_wrap=True)
+        if show_timezone:
+            table.add_column("时区", style="magenta", width=20, no_wrap=True)
         table.add_column("事件", min_width=16)
         table.add_column("参与人", style="yellow", width=14)
         table.add_column("备注", style="dim", max_width=24)
@@ -74,7 +83,11 @@ class TextRender:
             # 备注截断
             notes = event.notes[:20] + "…" if len(event.notes) > 20 else event.notes
 
-            table.add_row(date_str, event.time, title_str, people, notes, style=style)
+            row = [date_str, event.time]
+            if show_timezone:
+                row.append(getattr(event, "timezone", "") or self.config.timezone)
+            row.extend([title_str, people, notes])
+            table.add_row(*row, style=style)
 
         self.console.print(table)
 

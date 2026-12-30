@@ -99,6 +99,26 @@ class TestQueryEngine:
         # 3月25日(2) + 3月26日(1) + 3月27日(1) = 4
         assert len(events) == 4
 
+    def test_default_date_uses_timezone_today(self, tmp_path, monkeypatch):
+        """默认起止日期使用 QueryEngine 的时区今日"""
+        store = EventStore(tmp_path / "events")
+        qe = QueryEngine(store, "America/New_York")
+
+        monkeypatch.setattr("smart_calendar.query.engine.today_in_timezone", lambda tz: date(2026, 3, 25))
+
+        captured = {}
+
+        def fake_by_range(start, end):
+            captured["start"] = start
+            captured["end"] = end
+            return []
+
+        monkeypatch.setattr(qe, "by_range", fake_by_range)
+
+        qe.search("test")
+        assert captured["start"] == date(2026, 2, 23)
+        assert captured["end"] == date(2026, 4, 24)
+
 
 # ─── Aggregator 测试 ─────────────────────────────────────────
 

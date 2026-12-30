@@ -9,6 +9,7 @@ import pytest
 from smart_calendar.storage.event_store import Event
 from smart_calendar.render.calendar_render import CalendarRender
 from smart_calendar.utils.config import Config
+from smart_calendar.utils.timezones import build_event_view
 
 
 @pytest.fixture
@@ -96,6 +97,14 @@ class TestBuildEventData:
         result = render._build_event_data([])
         assert result == []
 
+    def test_conversion_view(self, render):
+        """支持已做时区换算的展示事件"""
+        event = _make_event(date(2026, 3, 25), "跨时区会", time="14:00-15:00")
+        view = build_event_view(event, "Asia/Shanghai", "America/New_York")
+        result = render._build_event_data([view])
+        assert len(result) == 1
+        assert result[0]["start_iso"].endswith("-04:00")
+
 
 class TestRenderHtml:
     """测试 render_html 输出"""
@@ -143,3 +152,47 @@ class TestConfigWorkHours:
         work_start, work_end = render.config.work_hours
         assert work_start == 9
         assert work_end == 18
+
+
+class TestBrowserResolution:
+    def test_resolve_system_browser_from_env(self, render, monkeypatch):
+        """优先使用显式配置的浏览器路径"""
+        monkeypatch.setenv("SC_BROWSER_EXECUTABLE", "/tmp/custom-chrome")
+        monkeypatch.setattr("os.path.isabs", lambda path: path.startswith("/"))
+        monkeypatch.setattr("os.access", lambda path, mode: path == "/tmp/custom-chrome")
+        assert render._resolve_system_browser() == "/tmp/custom-chrome"
+
+    def test_resolve_system_browser_from_path(self, render, monkeypatch):
+        """未配置时从 PATH 搜索浏览器"""
+        monkeypatch.delenv("SC_BROWSER_EXECUTABLE", raising=False)
+        monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/chromium" if name == "chromium" else None)
+        monkeypatch.setattr("os.access", lambda path, mode: False)
+        assert render._resolve_system_browser() == "/usr/bin/chromium"
+
+    def test_launch_args_include_no_sandbox_for_root(self, render, monkeypatch):
+        """root 环境下自动追加 no-sandbox"""
+        monkeypatch.setattr("os.geteuid", lambda: 0)
+        args = render._launch_args()
+        assert "--no-sandbox" in args
+
+    def test_launch_browser_falls_back_to_system_browser(self, render, monkeypatch):
+        """Playwright 自带浏览器不可用时回退到系统浏览器"""
+        sentinel = object()
+
+        class FakeChromium:
+            def __init__(self):
+                self.calls = 0
+
+            def launch(self, **kwargs):
+                self.calls += 1
+                if self.calls == 1:
+                    raise RuntimeError("missing bundled chromium")
+                assert kwargs["executable_path"] == "/usr/bin/chromium"
+                return sentinel
+
+        class FakePlaywright:
+            chromium = FakeChromium()
+
+        monkeypatch.setattr(render, "_resolve_system_browser", lambda: "/usr/bin/chromium")
+        monkeypatch.setattr(render, "_launch_args", lambda: ["--no-sandbox"])
+        assert render._launch_browser(FakePlaywright()) is sentinel

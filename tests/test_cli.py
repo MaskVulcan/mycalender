@@ -76,6 +76,7 @@ def _make_args(**kwargs):
         "search": None,
         "all": False,
         "event_id": None,
+        "timezone": None,
     }
     defaults.update(kwargs)
     return argparse.Namespace(**defaults)
@@ -178,6 +179,22 @@ class TestCmdAdd:
         assert "冲突" in captured.out
         assert "已有会议" in captured.out
 
+    def test_add_uses_incremental_vault_sync(self, svc, capsys):
+        """add 只触发增量 vault 同步"""
+        args = _make_args(
+            text=["代码评审"],
+            date="2026-03-25",
+            time="14:00",
+            title="代码评审",
+            category="技术",
+        )
+        with patch.object(svc.vault, "sync_after_event_add") as sync_mock:
+            with patch("smart_calendar.cli._svc", return_value=svc):
+                cmd_add(args)
+
+        capsys.readouterr()
+        sync_mock.assert_called_once()
+
 
 # ─── cmd_show 测试 ───────────────────────────────────────────
 
@@ -221,6 +238,24 @@ class TestCmdShow:
         captured = capsys.readouterr()
         assert "会议A" in captured.out
 
+    def test_show_with_timezone_conversion(self, svc, capsys):
+        """跨时区后应按目标日期展示"""
+        svc.store.add(Event(
+            id="",
+            date=date(2026, 3, 26),
+            time="01:00",
+            title="纽约白天会议",
+            category="会议",
+            timezone="Asia/Shanghai",
+        ))
+        args = _make_args(date="2026-03-25", timezone="America/New_York")
+        with patch("smart_calendar.cli._svc", return_value=svc):
+            cmd_show(args)
+
+        captured = capsys.readouterr()
+        assert "纽约白天会议" in captured.out
+        assert "America/New_York" in captured.out
+
 
 # ─── cmd_edit 测试 ───────────────────────────────────────────
 
@@ -262,6 +297,20 @@ class TestCmdEdit:
             with pytest.raises(CalendarError, match="未找到"):
                 cmd_edit(args)
 
+    def test_edit_uses_incremental_vault_sync(self, svc, capsys):
+        """edit 只刷新受影响的 note"""
+        saved = svc.store.add(Event(
+            id="", date=date(2026, 3, 25), time="14:00",
+            title="旧标题", category="会议",
+        ))
+        args = _make_args(event_id=saved.id, title="新标题")
+        with patch.object(svc.vault, "sync_after_event_update") as sync_mock:
+            with patch("smart_calendar.cli._svc", return_value=svc):
+                cmd_edit(args)
+
+        capsys.readouterr()
+        sync_mock.assert_called_once()
+
 
 # ─── cmd_delete 测试 ─────────────────────────────────────────
 
@@ -288,6 +337,20 @@ class TestCmdDelete:
 
         captured = capsys.readouterr()
         assert "未找到" in captured.out
+
+    def test_delete_uses_incremental_vault_sync(self, svc, capsys):
+        """delete 只刷新受影响的 note"""
+        saved = svc.store.add(Event(
+            id="", date=date(2026, 3, 25), time="14:00",
+            title="待删", category="会议",
+        ))
+        args = _make_args(event_id=saved.id)
+        with patch.object(svc.vault, "sync_after_event_delete") as sync_mock:
+            with patch("smart_calendar.cli._svc", return_value=svc):
+                cmd_delete(args)
+
+        capsys.readouterr()
+        sync_mock.assert_called_once()
 
 
 # ─── cmd_stats 测试 ──────────────────────────────────────────
@@ -341,6 +404,7 @@ class TestCmdPeople:
             "tips": None,
             "as_personality": False,
             "as_tip": False,
+            "timezone": None,
         }
         defaults.update(kwargs)
         return argparse.Namespace(**defaults)

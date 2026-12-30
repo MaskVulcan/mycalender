@@ -5,10 +5,12 @@ from __future__ import annotations
 import re
 import uuid
 from dataclasses import dataclass, field, asdict
-from datetime import date, datetime
+from datetime import date
 from pathlib import Path
 
 import frontmatter
+
+from smart_calendar.storage.obsidian import strip_generated_section
 
 
 @dataclass
@@ -24,6 +26,7 @@ class Event:
     location: str = ""
     notes: str = ""
     priority: str = "normal"  # high / normal / low
+    timezone: str = ""
 
     @property
     def start_hour(self) -> int:
@@ -86,14 +89,17 @@ class EventStore:
         events = post.metadata.get("events", [])
         return events, post.content
 
-    def _save_file(self, path: Path, events: list[dict], body: str = ""):
+    def _save_file(self, path: Path, events: list[dict], body: str = "", event_date: date | None = None):
         """保存 events 到 .md 文件"""
         self._ensure_dir(path)
         post = frontmatter.Post(body)
         post.metadata["events"] = events
-        if events:
-            # 从第一个事件提取日期写入 metadata
-            post.metadata["date"] = events[0].get("date", "")
+        if event_date is None and events:
+            raw_date = events[0].get("date", "")
+            if isinstance(raw_date, str) and raw_date:
+                event_date = date.fromisoformat(raw_date)
+        if event_date is not None:
+            post.metadata["date"] = event_date.isoformat()
         content = frontmatter.dumps(post)
         with open(path, "w", encoding="utf-8") as f:
             f.write(content)
@@ -106,7 +112,7 @@ class EventStore:
         path = self._date_to_path(event.date)
         events, body = self._load_file(path)
         events.append(event.to_dict())
-        self._save_file(path, events, body)
+        self._save_file(path, events, body, event_date=event.date)
         return event
 
     def find_conflicts(self, event_date: date, time_str: str) -> list[Event]:
@@ -206,9 +212,44 @@ class EventStore:
         all_events.sort(key=lambda e: (e.date, e.start_hour, e.start_minute))
         return all_events
 
+    def list_all_dates(self) -> list[date]:
+        """列出所有日期 note（含仅保留手写内容的空日记）"""
+        dates: list[date] = []
+        if not self.events_dir.exists():
+            return dates
+
+        for md_path in sorted(self.events_dir.rglob("*.md")):
+            try:
+                rel = md_path.relative_to(self.events_dir)
+            except ValueError:
+                continue
+
+            if len(rel.parts) != 3 or rel.suffix != ".md":
+                continue
+
+            year_str, month_str, file_name = rel.parts
+            stem = Path(file_name).stem
+            if not (year_str.isdigit() and month_str.isdigit() and stem.isdigit()):
+                continue
+
+            try:
+                dates.append(date(int(year_str), int(month_str), int(stem)))
+            except ValueError:
+                continue
+
+        return sorted(set(dates))
+
+    def list_all(self) -> list[Event]:
+        """列出全部事件"""
+        all_events: list[Event] = []
+        for dt in self.list_all_dates():
+            all_events.extend(self.get(dt))
+        all_events.sort(key=lambda e: (e.date, e.start_hour, e.start_minute))
+        return all_events
+
     def update(self, event_id: str, **kwargs) -> Event | None:
         """按 ID 更新日程字段"""
-        event = self._find_by_id(event_id)
+        event = self.get_by_id(event_id)
         if not event:
             return None
 
@@ -221,7 +262,7 @@ class EventStore:
                     e[k] = v
                 break
 
-        self._save_file(path, events_data, body)
+        self._save_file(path, events_data, body, event_date=event.date)
         return Event.from_dict(
             next(e for e in events_data if e.get("id") == event_id),
             event_date=event.date,
@@ -229,7 +270,7 @@ class EventStore:
 
     def delete(self, event_id: str) -> bool:
         """按 ID 删除日程"""
-        event = self._find_by_id(event_id)
+        event = self.get_by_id(event_id)
         if not event:
             return False
 
@@ -238,11 +279,30 @@ class EventStore:
         events_data = [e for e in events_data if e.get("id") != event_id]
 
         if events_data:
-            self._save_file(path, events_data, body)
+            self._save_file(path, events_data, body, event_date=event.date)
         elif path.exists():
-            path.unlink()
+            manual_body = strip_generated_section(body)
+            if manual_body.strip():
+                self._save_file(path, [], manual_body, event_date=event.date)
+            else:
+                path.unlink()
 
         return True
+
+    def set_note_body(self, dt: date, body: str):
+        """直接更新某一天 note 正文，不修改事件列表"""
+        path = self._date_to_path(dt)
+        events_data, _ = self._load_file(path)
+        self._save_file(path, events_data, body, event_date=dt)
+
+    def get_note_body(self, dt: date) -> str:
+        """读取某一天 note 正文"""
+        _, body = self._load_file(self._date_to_path(dt))
+        return body
+
+    def get_by_id(self, event_id: str) -> Event | None:
+        """按 ID 获取单条日程"""
+        return self._find_by_id(event_id)
 
     def _find_by_id(self, event_id: str) -> Event | None:
         """根据 ID 查找事件（从 ID 提取日期缩小搜索范围）"""

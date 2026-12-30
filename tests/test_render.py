@@ -14,6 +14,7 @@ from smart_calendar.query.aggregator import AggResult
 from smart_calendar.render.text_render import TextRender
 from smart_calendar.utils.config import Config
 from smart_calendar.utils.holidays import get_day_type, get_day_label, get_holiday_name
+from smart_calendar.utils.timezones import build_event_view
 
 
 # ─── TextRender 测试 ─────────────────────────────────────────
@@ -88,6 +89,15 @@ class TestTextRender:
         pos_a = captured.out.find("A")
         pos_b = captured.out.find("B")
         assert pos_a < pos_b
+
+    def test_render_schedule_with_timezone_column(self, render, capsys):
+        """可以显示时区列"""
+        event = _make_event(date(2026, 3, 26), "跨时区会议", time="01:00-02:00")
+        event.timezone = "Asia/Shanghai"
+        view = build_event_view(event, "Asia/Shanghai", "America/New_York")
+        render.render_schedule([view], show_timezone=True)
+        captured = capsys.readouterr()
+        assert "America/New_York" in captured.out
 
     def test_render_stats(self, render, capsys):
         """渲染统计结果"""
@@ -197,3 +207,50 @@ class TestHolidays:
         for day in range(1, 8):
             label = get_day_label(date(2026, 3, day))
             assert isinstance(label, str)
+
+    def test_get_upcoming_holidays_uses_timezone_today(self, monkeypatch):
+        """节假日默认起点走指定时区的今天"""
+        monkeypatch.setattr("smart_calendar.utils.holidays.today_in_timezone", lambda tz: date(2026, 1, 1))
+        from smart_calendar.utils.holidays import get_upcoming_holidays
+
+        result = get_upcoming_holidays(days=1, timezone="America/New_York")
+        assert isinstance(result, list)
+
+
+class TestHeatmapRenderDefaults:
+    def test_render_year_default_year_uses_config_timezone(self, tmp_path, monkeypatch):
+        """未指定年份时使用配置时区的当前年"""
+        pytest.importorskip("july")
+        pytest.importorskip("matplotlib")
+        from smart_calendar.render.heatmap_render import HeatmapRender
+
+        config_dir = tmp_path / "data"
+        config_dir.mkdir()
+        (config_dir / "config.yml").write_text("""
+categories:
+  其他:
+    color: "#DFE6E9"
+    icon: "📌"
+    heatmap_cmap: "Greys"
+
+defaults:
+  timezone: "America/New_York"
+  data_dir: "./data"
+  output_dir: "./output"
+""")
+        render = HeatmapRender(Config(tmp_path))
+        monkeypatch.setattr(
+            "smart_calendar.render.heatmap_render.today_in_timezone",
+            lambda tz: date(2027, 1, 2),
+        )
+
+        captured = {}
+
+        def fake_draw(ax, year, daily_counts, cmap):
+            captured["year"] = year
+
+        monkeypatch.setattr(render, "_draw_year_heatmap", fake_draw)
+
+        out = tmp_path / "output" / "year.png"
+        render.render_year({}, out)
+        assert captured["year"] == 2027

@@ -16,12 +16,14 @@ if not hasattr(matplotlib.cbook, "MatplotlibDeprecationWarning"):
 matplotlib.use("Agg")
 
 import re
+import subprocess
 import july
 import matplotlib.pyplot as plt
 
 from smart_calendar.query.aggregator import AggResult
 from matplotlib.colors import LinearSegmentedColormap
 import numpy as np
+from smart_calendar.utils.timezones import today_in_timezone
 
 def _clean_title(title: str) -> str:
     """移除 emoji 等可能导致 matplotlib 乱码的字符"""
@@ -62,11 +64,51 @@ def _find_chinese_font() -> str | None:
 
     import matplotlib.font_manager as fm
 
-    available = {f.name for f in fm.fontManager.ttflist}
+    def _lookup() -> str | None:
+        available = {f.name for f in fm.fontManager.ttflist}
+        for font in _FONT_CANDIDATES:
+            if font in available:
+                return font
+        return None
+
+    found = _lookup()
+    if found:
+        _CHINESE_FONT = found
+        return found
+
+    # 新装字体后 Matplotlib 的缓存可能还没刷新，强制重载一次。
+    try:
+        fm._load_fontmanager(try_read_cache=False)
+        found = _lookup()
+        if found:
+            _CHINESE_FONT = found
+            return found
+    except Exception:
+        pass
+
+    # Matplotlib 自己没扫到时，回退到系统 fontconfig，再把字体手动注册进去。
     for font in _FONT_CANDIDATES:
-        if font in available:
-            _CHINESE_FONT = font
-            return font
+        try:
+            proc = subprocess.run(
+                ["fc-match", "-f", "%{file}\n", font],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+        except Exception:
+            continue
+
+        font_path = proc.stdout.strip()
+        if not font_path:
+            continue
+        try:
+            fm.fontManager.addfont(font_path)
+            family = fm.FontProperties(fname=font_path).get_name()
+            _CHINESE_FONT = family
+            return family
+        except Exception:
+            continue
+
     _CHINESE_FONT = ""
     return None
 
@@ -237,7 +279,7 @@ class HeatmapRender:
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         if year is None:
-            year = date.today().year
+            year = today_in_timezone(self.config.timezone).year
 
         actual_title = title or f"{year}年 事件总览"
         

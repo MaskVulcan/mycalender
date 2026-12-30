@@ -1,10 +1,14 @@
 # User data (personal schedules)
 data/events/
 data/people/
+data/categories/
 data/config.yml
+data/index.md
+data/.obsidian/
 
 # Generated output
 output/
+bin/
 
 # Python
 __pycache__/
@@ -33,3 +37,6 @@ Thumbs.db
 
 # Playwright browsers
 .playwright/
+.pytest_cache/
+.codex
+.codex/

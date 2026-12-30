@@ -7,6 +7,8 @@ from pathlib import Path
 
 import frontmatter
 
+from smart_calendar.storage.obsidian import strip_generated_section
+
 
 @dataclass
 class Person:
@@ -37,7 +39,7 @@ class Person:
             collaboration_tips=meta.get("collaboration_tips", []),
             contact=meta.get("contact", ""),
             tags=meta.get("tags", []),
-            notes=post.content,
+            notes=strip_generated_section(post.content),
         )
 
 
@@ -56,6 +58,7 @@ class PeopleStore:
 
     def _save(self, person: Person):
         """保存人物档案"""
+        self.people_dir.mkdir(parents=True, exist_ok=True)
         post = frontmatter.Post(person.notes)
         post.metadata.update(person.to_dict())
         content = frontmatter.dumps(post)
@@ -66,6 +69,13 @@ class PeopleStore:
         """添加人物档案"""
         self._save(person)
         return person
+
+    def ensure_stub(self, name: str) -> Person:
+        """确保参与人至少有一个占位档案，方便 Obsidian 形成可点开的链接"""
+        person = self.get(name)
+        if person:
+            return person
+        return self.add(Person(name=name))
 
     def get(self, name: str) -> Person | None:
         """获取人物档案"""
@@ -124,6 +134,8 @@ class PeopleStore:
         """列出所有人物档案"""
         persons = []
         for path in sorted(self.people_dir.glob("*.md")):
+            if path.name == "index.md":
+                continue
             post = frontmatter.load(str(path))
             persons.append(Person.from_post(post))
         return persons

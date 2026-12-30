@@ -27,6 +27,7 @@ dev = [
 
 [project.scripts]
 sc = "smart_calendar.cli:main"
+mycalender = "smart_calendar.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["smart_calendar*"]

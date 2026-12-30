@@ -11,10 +11,17 @@ from pathlib import Path
 from smart_calendar.utils.config import Config
 from smart_calendar.storage.event_store import Event, EventStore
 from smart_calendar.storage.people_store import Person, PeopleStore
+from smart_calendar.storage.vault import VaultSync
 from smart_calendar.parser.date_parser import DateParser
 from smart_calendar.query.engine import QueryEngine
 from smart_calendar.query.aggregator import Aggregator
 from smart_calendar.render.text_render import TextRender
+from smart_calendar.utils.timezones import (
+    FETCH_MARGIN_DAYS,
+    display_events_for_range,
+    normalize_timezone,
+    today_in_timezone,
+)
 
 
 # ─── 自定义异常 ──────────────────────────────────────────────
@@ -41,6 +48,7 @@ class _Services:
         self._query: QueryEngine | None = None
         self._aggregator: Aggregator | None = None
         self._render: TextRender | None = None
+        self._vault: VaultSync | None = None
 
     @property
     def config(self) -> Config:
@@ -69,7 +77,7 @@ class _Services:
     @property
     def query(self) -> QueryEngine:
         if self._query is None:
-            self._query = QueryEngine(self.store)
+            self._query = QueryEngine(self.store, self.config.timezone)
         return self._query
 
     @property
@@ -84,10 +92,56 @@ class _Services:
             self._render = TextRender(self.config)
         return self._render
 
+    @property
+    def vault(self) -> VaultSync:
+        if self._vault is None:
+            self._vault = VaultSync(self.config, self.store, self.people)
+        return self._vault
+
 
 def _svc() -> _Services:
     """获取服务容器实例"""
     return _Services()
+
+
+def _resolve_timezone(svc: _Services, raw_timezone: str | None) -> str:
+    """解析并校验时区参数"""
+    timezone = raw_timezone or svc.config.timezone
+    try:
+        return normalize_timezone(timezone)
+    except Exception as exc:
+        raise CalendarError(f"无效时区: {timezone}") from exc
+
+
+def _parser_for_timezone(svc: _Services, raw_timezone: str | None) -> DateParser:
+    """按指定时区返回解析器"""
+    timezone = _resolve_timezone(svc, raw_timezone)
+    if timezone == svc.config.timezone:
+        return svc.parser
+    return DateParser(timezone)
+
+
+def _fetch_range_for_timezone(start: date, end: date) -> tuple[date, date]:
+    """扩展抓取范围，覆盖跨时区跨日场景"""
+    return start - timedelta(days=FETCH_MARGIN_DAYS), end + timedelta(days=FETCH_MARGIN_DAYS)
+
+
+def _display_events(
+    svc: _Services,
+    events: list[Event],
+    *,
+    start: date,
+    end: date,
+    timezone: str,
+):
+    """将事件换算到目标时区并按目标日期范围过滤"""
+    return display_events_for_range(
+        events,
+        default_timezone=svc.config.timezone,
+        target_timezone=timezone,
+        start=start,
+        end=end,
+    )
 
 
 # ─── add 命令 ───────────────────────────────────────────────
@@ -96,20 +150,22 @@ def _svc() -> _Services:
 def cmd_add(args):
     """添加日程"""
     svc = _svc()
+    parser = _parser_for_timezone(svc, args.timezone)
+    event_timezone = _resolve_timezone(svc, args.timezone)
 
     text = " ".join(args.text)
 
     # 解析日期
-    dt = svc.parser.parse(text)
+    dt = parser.parse(text)
     if dt is None and args.date:
-        dt = svc.parser.parse(args.date)
+        dt = parser.parse(args.date)
     if dt is None:
         raise CalendarError("无法识别日期，请用 --date 指定，如 --date '明天' 或 --date '2026-03-25'")
 
     event_date = dt.date() if hasattr(dt, "date") and callable(dt.date) else dt
 
     # 解析时间
-    time_str = args.time or svc.parser.parse_time_only(text)
+    time_str = args.time or parser.parse_time_only(text)
     if not time_str:
         time_str = f"{dt.hour:02d}:{dt.minute:02d}" if dt.hour or dt.minute else "09:00"
 
@@ -134,6 +190,7 @@ def cmd_add(args):
         location=args.location or "",
         notes=args.notes or "",
         priority=args.priority or "normal",
+        timezone=event_timezone,
     )
 
     # 冲突检测
@@ -145,12 +202,14 @@ def cmd_add(args):
         print("   （日程仍已添加，请注意安排）")
 
     event = svc.store.add(event)
+    svc.vault.sync_after_event_add(event)
 
     # 展示确认
     icon = svc.config.get_category_icon(category)
     print(f"\n✅ 日程已添加:")
     print(f"   {icon} {event.title}")
-    print(f"   📆 {svc.parser.format_date(event.date)} {event.time}")
+    print(f"   📆 {parser.format_date(event.date)} {event.time}")
+    print(f"   🌐 {event.timezone}")
     if participants:
         print(f"   👥 {', '.join(participants)}")
     if event.notes:
@@ -189,10 +248,12 @@ def _extract_title(text: str) -> str:
 def cmd_show(args):
     """查询并展示日程"""
     svc = _svc()
+    display_timezone = _resolve_timezone(svc, args.timezone)
+    parser = _parser_for_timezone(svc, display_timezone)
 
     # 确定查询范围
     if args.range:
-        result = svc.parser.parse_range(args.range)
+        result = parser.parse_range(args.range)
         if result:
             start, end = result
         else:
@@ -200,53 +261,67 @@ def cmd_show(args):
     elif args.month:
         import pendulum
 
-        now = pendulum.now(svc.config.timezone)
+        now = pendulum.now(display_timezone)
         start = now.start_of("month").date()
         end = now.end_of("month").date()
     elif args.week:
         import pendulum
 
-        now = pendulum.now(svc.config.timezone)
+        now = pendulum.now(display_timezone)
         start = now.start_of("week").date()
         end = now.end_of("week").date()
     elif args.date:
-        dt = svc.parser.parse_date_only(args.date)
+        dt = parser.parse_date_only(args.date)
         if dt:
             start = end = dt
         else:
             raise CalendarError(f"无法识别日期: {args.date}")
     else:
         # 默认：未来 7 天
-        start = date.today()
+        start = today_in_timezone(display_timezone)
         end = start + timedelta(days=6)
+
+    fetch_start, fetch_end = _fetch_range_for_timezone(start, end)
 
     # 查询
     if args.category:
-        events = svc.query.by_category(args.category, start, end)
+        events = svc.query.by_category(args.category, fetch_start, fetch_end)
         title_suffix = f"[{args.category}]"
     elif args.with_people:
-        events = svc.query.by_participant(args.with_people, start, end)
+        events = svc.query.by_participant(args.with_people, fetch_start, fetch_end)
         title_suffix = f"[与{args.with_people}]"
     elif args.search:
-        events = svc.query.search(args.search, start, end)
+        events = svc.query.search(args.search, fetch_start, fetch_end)
         title_suffix = f"[搜索: {args.search}]"
     else:
-        events = svc.query.by_range(start, end)
+        events = svc.query.by_range(fetch_start, fetch_end)
         title_suffix = ""
 
-    # 构建标题
-    date_label = svc.parser.format_date(start)
-    if start == end:
-        title = f"📅 {date_label} {title_suffix}"
-    else:
-        end_label = svc.parser.format_date(end)
-        title = f"📅 {date_label} ~ {end_label} {title_suffix}"
+    display_events = _display_events(
+        svc,
+        events,
+        start=start,
+        end=end,
+        timezone=display_timezone,
+    )
 
-    svc.render.render_schedule(events, title=title.strip())
+    # 构建标题
+    date_label = parser.format_date(start)
+    if start == end:
+        title = f"📅 {date_label} {title_suffix} [{display_timezone}]"
+    else:
+        end_label = parser.format_date(end)
+        title = f"📅 {date_label} ~ {end_label} {title_suffix} [{display_timezone}]"
+
+    svc.render.render_schedule(
+        display_events,
+        title=title.strip(),
+        show_timezone=True,
+    )
 
     # 展示日程中涉及的已知人物的协作提示
     all_participants = set()
-    for e in events:
+    for e in display_events:
         for p in e.participants:
             all_participants.add(p)
     if all_participants:
@@ -273,24 +348,34 @@ def cmd_show(args):
 def cmd_stats(args):
     """类别聚合统计"""
     svc = _svc()
+    display_timezone = _resolve_timezone(svc, args.timezone)
+    aggregator = Aggregator(display_timezone)
 
     period = "week" if args.week else "month"
 
     # 获取时间范围内的所有事件
-    start, end, _ = svc.aggregator.get_period_range(period)
-    all_events = svc.store.get_range(start, end)
+    start, end, _ = aggregator.get_period_range(period)
+    fetch_start, fetch_end = _fetch_range_for_timezone(start, end)
+    all_events = svc.store.get_range(fetch_start, fetch_end)
+    display_events = _display_events(
+        svc,
+        all_events,
+        start=start,
+        end=end,
+        timezone=display_timezone,
+    )
 
     if args.all:
         # 所有类别对比
-        categories = list({e.category for e in all_events})
+        categories = list({e.category for e in display_events})
         if not categories:
             print("📊 该时段暂无日程数据")
             return
-        results = svc.aggregator.compare(all_events, categories, period)
+        results = aggregator.compare(display_events, categories, period)
         svc.render.render_compare(results)
     else:
         category = args.category or "其他"
-        result = svc.aggregator.summary(all_events, category, period)
+        result = aggregator.summary(display_events, category, period)
         svc.render.render_stats(result)
 
 
@@ -300,6 +385,7 @@ def cmd_stats(args):
 def cmd_edit(args):
     """编辑日程"""
     svc = _svc()
+    before = svc.store.get_by_id(args.event_id)
 
     kwargs = {}
     if args.title:
@@ -316,16 +402,21 @@ def cmd_edit(args):
         kwargs["notes"] = args.notes
     if args.priority:
         kwargs["priority"] = args.priority
+    if args.timezone:
+        kwargs["timezone"] = _resolve_timezone(svc, args.timezone)
 
     if not kwargs:
         raise CalendarError("请至少指定一个要修改的字段，如 --title, --time, --category 等")
 
     updated = svc.store.update(args.event_id, **kwargs)
     if updated:
+        if before:
+            svc.vault.sync_after_event_update(before, updated)
         icon = svc.config.get_category_icon(updated.category)
         print(f"\n✅ 日程已更新:")
         print(f"   {icon} {updated.title}")
         print(f"   📆 {svc.parser.format_date(updated.date)} {updated.time}")
+        print(f"   🌐 {updated.timezone or svc.config.timezone}")
         if updated.participants:
             print(f"   👥 {', '.join(updated.participants)}")
         print(f"   🔖 ID: {updated.id}\n")
@@ -339,7 +430,10 @@ def cmd_edit(args):
 def cmd_delete(args):
     """删除日程"""
     svc = _svc()
+    before = svc.store.get_by_id(args.event_id)
     if svc.store.delete(args.event_id):
+        if before:
+            svc.vault.sync_after_event_delete(before)
         print(f"✅ 已删除: {args.event_id}")
     else:
         print(f"❌ 未找到: {args.event_id}")
@@ -351,14 +445,17 @@ def cmd_delete(args):
 def cmd_render(args):
     """生成日历图片"""
     svc = _svc()
+    display_timezone = _resolve_timezone(svc, args.timezone)
+    parser = _parser_for_timezone(svc, display_timezone)
+    aggregator = Aggregator(display_timezone)
 
     import pendulum
 
-    now = pendulum.now(svc.config.timezone)
+    now = pendulum.now(display_timezone)
 
     # 确定时间范围
     if args.range:
-        result = svc.parser.parse_range(args.range)
+        result = parser.parse_range(args.range)
         if result:
             start, end = result
         else:
@@ -375,6 +472,15 @@ def cmd_render(args):
     output_dir = svc.config.output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
     out = None  # 防止提前 return 时 out 未定义
+    fetch_start, fetch_end = _fetch_range_for_timezone(start, end)
+    all_events = svc.store.get_range(fetch_start, fetch_end)
+    display_events = _display_events(
+        svc,
+        all_events,
+        start=start,
+        end=end,
+        timezone=display_timezone,
+    )
 
     if args.heatmap:
         # ── 热力图模式 ──
@@ -383,16 +489,14 @@ def cmd_render(args):
         heatmap = HeatmapRender(svc.config)
         category = args.heatmap
 
-        all_events = svc.store.get_range(start, end)
-
         if category == "__all__":
             # 所有类别对比热力图
-            categories = list({e.category for e in all_events})
+            categories = list({e.category for e in display_events})
             if not categories:
                 print("📊 该时段暂无日程数据")
                 return
             period = "month" if args.month else "week"
-            results = svc.aggregator.compare(all_events, categories, period)
+            results = aggregator.compare(display_events, categories, period)
             out = output_dir / "heatmap_compare.png"
             heatmap.render_category_comparison(results, out)
             print(f"✅ 类别对比热力图已生成: {out}")
@@ -404,18 +508,32 @@ def cmd_render(args):
 
             year_start = pendulum.date(now.year, 1, 1)
             year_end = pendulum.date(now.year, 12, 31)
-            year_events = svc.store.get_range(year_start, year_end)
-            filtered = [e for e in year_events if e.category == category]
+            year_fetch_start, year_fetch_end = _fetch_range_for_timezone(year_start, year_end)
+            year_events = svc.store.get_range(year_fetch_start, year_fetch_end)
+            year_display_events = _display_events(
+                svc,
+                year_events,
+                start=year_start,
+                end=year_end,
+                timezone=display_timezone,
+            )
+            filtered = [e for e in year_display_events if e.category == category]
             daily = dict(Counter(e.date for e in filtered))
             icon = svc.config.get_category_icon(category)
             cmap = svc.config.get_category_cmap(category)
             out = output_dir / f"heatmap_{category}_year.png"
-            heatmap.render_year(daily, out, year=now.year, title=f"{icon} {now.year}年「{category}」", cmap=cmap)
+            heatmap.render_year(
+                daily,
+                out,
+                year=now.year,
+                title=f"{icon} {now.year}年「{category}」[{display_timezone}]",
+                cmap=cmap,
+            )
             print(f"✅ 年度热力图已生成: {out}")
         else:
             # 单月/单周热力图
             period = "month" if args.month else "week"
-            result = svc.aggregator.summary(all_events, category, period)
+            result = aggregator.summary(display_events, category, period)
             out = output_dir / f"heatmap_{category}_{period}.png"
             heatmap.render_month(result, out)
             print(f"✅ 热力图已生成: {out}")
@@ -429,32 +547,35 @@ def cmd_render(args):
         cal_render = CalendarRender(svc.config)
 
         view = args.view or "week"
-        events = svc.store.get_range(start, end)
 
         # focus_date: 视图中心日期
         if view == "month":
             focus = start.replace(day=15)
         elif view == "day" and args.date:
-            focus = svc.parser.parse_date_only(args.date) or start
+            focus = parser.parse_date_only(args.date) or start
         else:
             focus = start
 
-        date_range_str = f"{svc.parser.format_date(start)} ~ {svc.parser.format_date(end)}"
+        date_range_str = f"{parser.format_date(start)} ~ {parser.format_date(end)} [{display_timezone}]"
         out = output_dir / f"calendar_{view}.png"
 
         print(f"🎨 正在生成 {view} 视图日历图...")
         cal_render.render_png(
-            events,
+            display_events,
             output_path=out,
             view=view,
             focus_date=focus,
-            title="Smart Calendar",
+            title=f"Smart Calendar · {display_timezone}",
             date_range=date_range_str,
         )
         print(f"✅ 日历图已生成: {out}")
 
         # 同时输出文字版
-        svc.render.render_schedule(events, title=f"📅 {date_range_str}")
+        svc.render.render_schedule(
+            display_events,
+            title=f"📅 {date_range_str}",
+            show_timezone=True,
+        )
 
     # 尝试用系统默认应用打开图片（跨平台）
     if args.open and out and out.exists():
@@ -501,6 +622,7 @@ def _cmd_people_add(args, svc: _Services):
         person.collaboration_tips = [t.strip() for t in args.tips.split(",")]
 
     svc.people.add(person)
+    svc.vault.sync_after_person_change(name)
     print(f"\n✅ 人物档案已创建: {name}")
     svc.render.render_person(person)
 
@@ -508,6 +630,7 @@ def _cmd_people_add(args, svc: _Services):
 def _cmd_people_show(args, svc: _Services):
     """people show: 查看人物档案"""
     name = _require_name(args)
+    display_timezone = _resolve_timezone(svc, args.timezone)
 
     person = svc.people.get(name)
     if not person:
@@ -515,11 +638,24 @@ def _cmd_people_show(args, svc: _Services):
     svc.render.render_person(person)
 
     # 同时展示与此人相关的近期日程
-    start = date.today() - timedelta(days=30)
-    end = date.today() + timedelta(days=30)
-    events = svc.query.by_participant(name, start, end)
-    if events:
-        svc.render.render_schedule(events, title=f"📅 与「{name}」相关的近期日程")
+    today = today_in_timezone(display_timezone)
+    start = today - timedelta(days=30)
+    end = today + timedelta(days=30)
+    fetch_start, fetch_end = _fetch_range_for_timezone(start, end)
+    events = svc.query.by_participant(name, fetch_start, fetch_end)
+    display_events = _display_events(
+        svc,
+        events,
+        start=start,
+        end=end,
+        timezone=display_timezone,
+    )
+    if display_events:
+        svc.render.render_schedule(
+            display_events,
+            title=f"📅 与「{name}」相关的近期日程 [{display_timezone}]",
+            show_timezone=True,
+        )
 
 
 def _cmd_people_note(args, svc: _Services):
@@ -541,6 +677,7 @@ def _cmd_people_note(args, svc: _Services):
         label = "备忘"
 
     if person:
+        svc.vault.sync_after_person_change(name)
         print(f"✅ 已为「{name}」添加{label}: {note_text}")
     else:
         raise CalendarError(f"未找到「{name}」的档案，请先用 'sc people add {name}' 创建")
@@ -575,6 +712,7 @@ def _cmd_people_update(args, svc: _Services):
 
     person = svc.people.update(name, **kwargs)
     if person:
+        svc.vault.sync_after_person_change(name)
         print(f"✅ 已更新「{name}」的档案")
         svc.render.render_person(person)
     else:
@@ -586,6 +724,7 @@ def _cmd_people_delete(args, svc: _Services):
     name = _require_name(args)
 
     if svc.people.delete(name):
+        svc.vault.sync_after_person_delete(name)
         print(f"✅ 已删除「{name}」的档案")
     else:
         raise CalendarError(f"未找到「{name}」的档案")
@@ -611,12 +750,19 @@ def cmd_people(args):
         raise CalendarError("未知操作，可用: add, show, note, list, update, delete")
 
 
+def cmd_vault(args):
+    """刷新 Obsidian vault 关联"""
+    svc = _svc()
+    svc.vault.refresh_all()
+    print(f"✅ Obsidian vault 已刷新: {svc.config.data_dir}")
+
+
 # ─── 主入口 ──────────────────────────────────────────────────
 
 
 def main():
     parser = argparse.ArgumentParser(
-        prog="sc",
+        prog=Path(sys.argv[0]).name or "sc",
         description="Smart Calendar — 基于 Markdown 的个人日程管理工具",
     )
     subparsers = parser.add_subparsers(dest="command", help="可用命令")
@@ -632,6 +778,7 @@ def main():
     p_add.add_argument("--location", "-l", help="地点")
     p_add.add_argument("--notes", "-n", help="备注")
     p_add.add_argument("--priority", "-p", choices=["high", "normal", "low"], default="normal")
+    p_add.add_argument("--timezone", "-z", help="事件原始时区，如 Asia/Shanghai 或 America/New_York")
     p_add.set_defaults(func=cmd_add)
 
     # ── show ──
@@ -643,6 +790,7 @@ def main():
     p_show.add_argument("--category", "-c", help="按类别筛选")
     p_show.add_argument("--with", dest="with_people", help="按参与人筛选")
     p_show.add_argument("--search", "-s", help="关键字搜索")
+    p_show.add_argument("--timezone", "-z", help="按目标时区展示，如 Asia/Shanghai 或 America/New_York")
     p_show.set_defaults(func=cmd_show)
 
     # ── stats ──
@@ -650,6 +798,7 @@ def main():
     p_stats.add_argument("category", nargs="?", help="要统计的类别")
     p_stats.add_argument("--week", "-w", action="store_true", help="统计本周")
     p_stats.add_argument("--all", "-a", action="store_true", help="所有类别对比")
+    p_stats.add_argument("--timezone", "-z", help="按目标时区统计")
     p_stats.set_defaults(func=cmd_stats)
 
     # ── render ──
@@ -662,6 +811,7 @@ def main():
     p_render.add_argument("--range", "-r", help="日期范围")
     p_render.add_argument("--date", "-d", help="指定日期（day 视图用）")
     p_render.add_argument("--open", "-o", action="store_true", help="生成后自动打开图片")
+    p_render.add_argument("--timezone", "-z", help="按目标时区渲染")
     p_render.set_defaults(func=cmd_render)
 
     # ── people ──
@@ -677,7 +827,12 @@ def main():
     p_people.add_argument("--tips", help="协作建议，逗号分隔（add 时使用）")
     p_people.add_argument("--as-personality", action="store_true", help="note 操作: 标记内容为性格特征")
     p_people.add_argument("--as-tip", action="store_true", help="note 操作: 标记内容为协作建议")
+    p_people.add_argument("--timezone", "-z", help="show 操作时按目标时区展示相关日程")
     p_people.set_defaults(func=cmd_people)
+
+    # ── vault ──
+    p_vault = subparsers.add_parser("vault", help="刷新 Obsidian vault 索引和双链")
+    p_vault.set_defaults(func=cmd_vault)
 
     # ── edit ──
     p_edit = subparsers.add_parser("edit", help="编辑日程")
@@ -689,6 +844,7 @@ def main():
     p_edit.add_argument("--location", "-l", help="新地点")
     p_edit.add_argument("--notes", "-n", help="新备注")
     p_edit.add_argument("--priority", "-p", choices=["high", "normal", "low"], help="新优先级")
+    p_edit.add_argument("--timezone", "-z", help="新的事件原始时区")
     p_edit.set_defaults(func=cmd_edit)
 
     # ── delete ──

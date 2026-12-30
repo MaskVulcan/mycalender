@@ -70,6 +70,10 @@ class Config:
         return self.data_dir / "people"
 
     @property
+    def categories_dir(self) -> Path:
+        return self.data_dir / "categories"
+
+    @property
     def work_hours(self) -> tuple[int, int]:
         """返回工作时间范围 (start_hour, end_hour)"""
         wh = self._data.get("defaults", {}).get("work_hours", [9, 18])

@@ -113,16 +113,18 @@ class TestEventStore:
         e = Event(
             id="evt_001", date=date(2026, 3, 25), time="14:00",
             title="测试", category="技术", participants=["张三"],
-            location="3楼", notes="备注", priority="high",
+            location="3楼", notes="备注", priority="high", timezone="America/New_York",
         )
         d = e.to_dict()
         assert d["date"] == "2026-03-25"
         assert d["participants"] == ["张三"]
+        assert d["timezone"] == "America/New_York"
 
         restored = Event.from_dict(d)
         assert restored.id == e.id
         assert restored.date == e.date
         assert restored.participants == ["张三"]
+        assert restored.timezone == "America/New_York"
 
 
 # ─── PeopleStore 测试 ────────────────────────────────────────
